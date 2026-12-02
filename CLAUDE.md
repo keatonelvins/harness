@@ -8,7 +8,7 @@ how things run:
 - a dev server lives in a rex tab, started through portless: https://<project>.localhost
 - to see it on the phone: `portless <name> --tailscale <command>`, then https://<machine>.gorgon-bonito.ts.net
 - stop a dev server by its own pid, never `pkill -f` a pattern: that takes down every project's route and the portless proxy (back with `portless proxy stop && portless proxy start --port 1355 --https`)
-- `~/os/mac/Brewfile` is a map of what's installed, please read
+- `~/os/mac/setup.md` is how a mac here gets set up, so also a map of what's installed, please read
 
 web:
 - search: `exa search` (`~/os/harness/exa`, run `exa --help`)
@@ -19,6 +19,6 @@ web:
 - `exa read` only if a site blocks the direct fetch
 
 stack:
-- js: `vp` (dev, build, test, lint, brings/manages node, use w/ `@cloudflare/oxlint-config`)
+- js: `vp` (dev, build, test, lint, brings/manages node, use w/ `@cloudflare/oxlint-config`). js clis are `vp install -g`, never brew or npm
 - cloudflare: `cf`
 - python: `uv`

@@ -8,7 +8,7 @@
 # hardware over the page. The 17 Pro's numbers match screenshots from keaton's phone.
 set -euo pipefail
 
-pw=/opt/homebrew/bin/playwright-cli # brew's: run-code, -s sessions, open --device
+pw=playwright-cli # vp install -g @playwright/cli
 session=${PWA_SESSION:-pwa} # parallel agents each take their own
 export PLAYWRIGHT_MCP_OUTPUT_DIR=/tmp/pwa # its snapshots and logs land here, not in the cwd
 
@@ -22,7 +22,7 @@ pwa PAGE [--device pro|15] [--sw]   open PAGE as its installed iPhone app, in th
   --sw         leave the page's service worker on (see below)
 pwa shot [FILE] [--hires|--full-page]   screenshot in css px (--hires: 3x) to FILE or /tmp/pwa/shot.png; prints the path
 pwa eval|click|fill|type|press|snapshot|goto|reload|console|close ...   the same in the session
-  anything else: /opt/homebrew/bin/playwright-cli -s=$PWA_SESSION <command> (default pwa)
+  anything else: playwright-cli -s=$PWA_SESSION <command> (default pwa)
 
 What the page sees, on the 17 Pro: a 402x874 window at 3x, touch, env(safe-area-inset-*) 62 top and
 34 bottom, (display-mode: standalone), navigator.standalone, maxTouchPoints 5, platform iPhone, and
