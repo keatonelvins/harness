@@ -1,57 +1,46 @@
 #!/usr/bin/env bash
-# pwa: see and poke a page the way its installed iPhone home-screen app shows it, in WebKit.
-#
-# An installed app with viewport-fit=cover fills the screen, under the status bar and the home
-# indicator, and iOS says how much of each edge is covered through env(safe-area-inset-*).
-# Playwright's WebKit can set none of that (nor display-mode, navigator.standalone or the touch
-# points), so this rewrites what the server sends, fakes the rest in an init script, and draws the
-# hardware over the page. The 17 Pro's numbers match screenshots from keaton's phone.
 set -euo pipefail
 
-pw=playwright-cli # vp install -g @playwright/cli
-session=${PWA_SESSION:-pwa} # parallel agents each take their own
-export PLAYWRIGHT_MCP_OUTPUT_DIR=/tmp/pwa # its snapshots and logs land here, not in the cwd
+pw=playwright-cli
+session=${PWA_SESSION:-pwa}
+export PLAYWRIGHT_MCP_OUTPUT_DIR=/tmp/pwa
 
 usage() {
   cat <<'EOF'
-pwa PAGE [--device pro|15] [--sw]   open PAGE as its installed iPhone app, in the playwright-cli session
-                                    $PWA_SESSION (default pwa; parallel agents each set their own)
-  PAGE         a portless route and path: sheep/?x=1 is https://sheep.localhost:1355/?x=1, and a
-               worktree's route works the same (ui6.sheep/), or a url, or a host like example.com/path
-  --device     pro: iPhone 17 Pro (default, checked against the real phone); 15: iPhone 15 (unverified)
-  --sw         leave the page's service worker on (see below)
-pwa shot [FILE] [--hires|--full-page]   screenshot in css px (--hires: 3x) to FILE or /tmp/pwa/shot.png; prints the path
-pwa eval|click|fill|type|press|snapshot|goto|reload|console|close ...   the same in the session
-  anything else: playwright-cli -s=$PWA_SESSION <command> (default pwa)
+pwa PAGE [--device pro|15] [--sw]   open PAGE as its installed iPhone app (WebKit) in playwright-cli
+                                    session $PWA_SESSION (default pwa; one per parallel agent)
+  PAGE       portless route (sheep/?x=1 is https://sheep.localhost:1355/?x=1; worktree ui6.sheep/),
+             url, or host/path. a fresh browser, so a login is gone (pwa goto keeps it)
+  --device   pro: iPhone 17 Pro (default, checked against the real phone) | 15: iPhone 15 (unverified)
+  --sw       keep the page's service worker on (see service worker)
+pwa shot [FILE] [--hires|--full-page]   css px (--hires 3x) to FILE or /tmp/pwa/shot.png; prints path
+pwa goto PAGE                           navigate in the session
+pwa eval|click|fill|type|press|snapshot|reload|console|close ...   via playwright-cli -s=$PWA_SESSION
+  anything else: playwright-cli -s=$PWA_SESSION yourself
 
-What the page sees, on the 17 Pro: a 402x874 window at 3x, touch, env(safe-area-inset-*) 62 top and
-34 bottom, (display-mode: standalone), navigator.standalone, maxTouchPoints 5, platform iPhone, and
-100svh = 812px, the screen less the status bar (dvh, lvh and vh follow the 874 window). On top:
-status bar, Dynamic Island, home indicator and rounded corners, which take no clicks and stay out of
-snapshots. With apple-mobile-web-app-status-bar-style black-translucent, iOS 26 blurs the top of the
-page, fully over the safe area and fading out 36px below it, and picks dark or light ink from what's
-under it: pwa draws the blur and samples the ink at every shot. Both are fitted to one daytime
-screenshot from keaton's phone (dark ink over green), so light ink over a dark page is a guess.
-Reportedly iOS 26 also blurs below the default style's opaque bar, and a fixed, full-width box with a
-background on the top edge swaps the blur for its colour; pwa models neither. Otherwise the ink
-follows the style and the color scheme. This assumes viewport-fit=cover and warns when the page lacks
-it. This view always fills the screen, but iOS 26 lays an installed app out one status bar short
-(innerHeight, visualViewport and 100dvh 812, a blank band at the bottom) while the page is shorter
-than the screen (WebKit bug 313800): sheep's style.css has the fix.
+page sees (17 Pro): 402x874 at 3x, touch, safe-area-inset 62 top / 34 bottom, display-mode standalone,
+navigator.standalone, maxTouchPoints 5, platform iPhone, 100svh 812 (less the status bar; vh dvh lvh 874).
+drawn on top, no clicks, not in snapshots: status bar, Dynamic Island, home indicator, rounded corners.
+assumes viewport-fit=cover; warns without it.
 
-The safe areas, display-mode in CSS and svh are rewritten into the HTML, CSS and JS as they load, so
-the service worker is off by default and every load comes from the server. With --sw it registers and
-caches, but its own fetches skip the rewriting, so its cache holds the raw files (safe areas 0, CSS
-display-mode browser). In testing it never took over the page's loads while the rewriting was on, so
-pages still came from the server: use --sw to test registering and caching, not offline.
+status bar: ink follows the style and color scheme. black-translucent: iOS 26 blurs the top (fully over
+the safe area, fading out 36px below) and picks ink from what's under it; pwa redoes both each shot,
+fitted to one screenshot (dark ink over green), so light ink over a dark page is a guess. not modeled:
+the blur under the default style's bar; a fixed full-width top box with a background replacing the blur.
 
-`pwa PAGE` starts a fresh browser, so a login is gone; `pwa goto PAGE` keeps the session.
+iOS 26 bug (WebKit 313800): while a page is shorter than the screen, the app is laid out one status bar
+short (innerHeight, visualViewport, 100dvh 812; a blank band at the bottom). pwa fills the screen
+regardless; sheep's style.css has the fix.
+
+service worker: off by default, since safe areas, display-mode and svh are rewritten into the HTML, CSS
+and JS as they load. --sw registers and caches, but caches the raw files (safe areas 0, display-mode
+browser) and never served the page's loads in testing: for testing registering and caching, not offline.
 EOF
 }
 
 die() { echo "pwa: $*" >&2; exit 1; }
 json() { jq -n --arg v "$1" '$v'; }
-run() { # run <js>: runs `async page => { <js> }` in the session and sets $out to what it returns
+run() {
   local raw
   # the last hop of a redirect never reaches the rewriting, so load() loads where it lands again
   raw=$("$pw" -s="$session" --raw run-code "async page => {
@@ -62,8 +51,7 @@ run() { # run <js>: runs `async page => { <js> }` in the session and sets $out t
   return 1
 }
 
-# Playwright's WebKit draws no backdrop-filter, so a shot first hands the hardware what's under its top
-# edge (with the hardware hidden), and the hardware blurs it and picks the ink from it
+# Playwright's WebKit draws no backdrop-filter, so the hardware blurs a screenshot of the top edge itself
 sample='const sample = async () => {
     const strip = await page.evaluate(() => {
       const hw = document.querySelector("pwa-hardware");
@@ -81,7 +69,7 @@ sample='const sample = async () => {
     }, png.toString("base64"));
   };'
 
-resolve() { # a portless name, host or url, as a url
+resolve() {
   case $1 in
     *://* | about:*) echo "$1" ;;
     localhost* | 127.0.0.1*) echo "http://$1" ;;
@@ -136,18 +124,15 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$page" ] || die "which page? (pwa --help)"
 
-# The devices: screen in css px, safe areas, corner radius, and Playwright's descriptor for the
-# rest (3x, touch, user agent, screen.*). The island, status bar and home indicator sit where they
-# do on a 17 Pro screenshot, relative to the screen's centre and edges.
 case $device in
-  pro) name='iPhone 17 Pro' spec='{"w":402,"h":874,"top":62,"bottom":34,"radius":55}' ;; # checked against the real phone
-  15) name='iPhone 15' spec='{"w":393,"h":852,"top":59,"bottom":34,"radius":55}' ;; # unverified
+  pro) name='iPhone 17 Pro' spec='{"w":402,"h":874,"top":62,"bottom":34,"radius":55}' ;;
+  15) name='iPhone 15' spec='{"w":393,"h":852,"top":59,"bottom":34,"radius":55}' ;;
   *) die "unknown device $device (pro, 15)" ;;
 esac
 url=$(resolve "$page")
 
 js=$(cat <<'EOF'
-  const small = D.h - D.top; // svh: an installed app's small viewport is the screen less the status bar
+  const small = D.h - D.top;
   const insets = { top: D.top, right: 0, bottom: D.bottom, left: 0 };
   const env = /env\(\s*safe-area-inset-(top|right|bottom|left)\s*(?:,[^()]*(?:\([^()]*\)[^()]*)*)?\)/g;
   const mode = /\(\s*display-mode\s*:\s*([a-z-]+)\s*\)/g;
@@ -180,10 +165,7 @@ js=$(cat <<'EOF'
     // Playwright's serviceWorkers: 'block' doesn't stop one in WebKit, so registering never finishes
     if (!sw && navigator.serviceWorker) navigator.serviceWorker.register = () => new Promise(() => {});
     if (window !== window.top) return;
-    // The hardware, in a closed shadow root so the page's CSS can't reach it. Over black-translucent the
-    // top edge blurs, fully over the safe area and fading out 36px below, and the ink is dark or light
-    // from the luminance there (WCAG's crossover, 0.179, fits the one phone screenshot). Over black the ink is white,
-    // otherwise dark on a light page and light on a dark one.
+    // closed shadow root, so the page's CSS can't reach it
     const host = document.createElement('pwa-hardware');
     host.setAttribute('aria-hidden', 'true');
     const strip = D.top + 36;
@@ -206,10 +188,9 @@ js=$(cat <<'EOF'
       const style = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.content || 'default';
       const clear = style === 'black-translucent';
       host.style.setProperty('--edge', clear ? 'block' : 'none');
-      const light = clear && luma !== undefined ? luma <= 0.179 : style !== 'default' || dark.matches;
+      const light = clear && luma !== undefined ? luma <= 0.179 : style !== 'default' || dark.matches; // WCAG's crossover fits the phone
       host.style.setProperty('--ink', light ? '#fff' : '#000');
     };
-    // three box blurs make a gaussian, faded out under the safe area as 1 - depth², the phone's curve
     const box = (src, dst, w, h, b, across) => {
       const n = across ? w : h, step = across ? 4 : w * 4, jump = across ? w * 4 : 4;
       for (let l = 0; l < (across ? h : w); l++) {
@@ -241,7 +222,7 @@ js=$(cat <<'EOF'
       for (let y = 0; y < h; y++) {
         const depth = Math.max(0, (y / k - D.top) / (strip - D.top));
         for (let x = y * w * 4; x < (y + 1) * w * 4; x += 4) {
-          img.data[x + 3] = 255 * (1 - depth ** 2);
+          img.data[x + 3] = 255 * (1 - depth ** 2); // the phone's fade
           if (!depth) for (let c = 0; c < 3; c++) rgb[c] += img.data[x + c];
         }
       }
@@ -274,8 +255,7 @@ EOF
 js="const D = $spec, name = $(json "$name"), url = $(json "$url"), sw = $sw;
 $js"
 
-# WebKit trusts portless's local CA through the keychain, but the rewriting fetches from node, which
-# needs it handed over (NODE_USE_SYSTEM_CA doesn't reach it)
+# the rewriting fetches from node, which needs portless's CA handed over (NODE_USE_SYSTEM_CA doesn't reach it)
 ca=${PORTLESS_STATE_DIR:-$HOME/.portless}/ca.pem
 if [ -r "$ca" ] && [ -z "${NODE_EXTRA_CA_CERTS:-}" ]; then export NODE_EXTRA_CA_CERTS=$ca; fi
 mkdir -p "$PLAYWRIGHT_MCP_OUTPUT_DIR"
