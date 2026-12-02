@@ -14,9 +14,10 @@ export PLAYWRIGHT_MCP_OUTPUT_DIR=/tmp/pwa # its snapshots and logs land here, no
 
 usage() {
   cat <<'EOF'
-pwa PAGE [--device pro|15] [--sw]   open PAGE as its installed iPhone app, in the playwright-cli session `pwa`
-  PAGE         a portless app and path: sheep/sheep/ is https://sheep.localhost/sheep/ (`portless get`
-               adds the port), or a url, or a host like keatonelvins.com/sheep/
+pwa PAGE [--device pro|15] [--sw]   open PAGE as its installed iPhone app, in the playwright-cli session
+                                    $PWA_SESSION (default pwa; parallel agents each set their own)
+  PAGE         a portless route and path: sheep/?x=1 is https://sheep.localhost:1355/?x=1, and a
+               worktree's route works the same (ui6.sheep/), or a url, or a host like example.com/path
   --device     pro: iPhone 17 Pro (default, checked against the real phone); 15: iPhone 15 (unverified)
   --sw         leave the page's service worker on (see below)
 pwa shot [FILE] [--hires|--full-page]   screenshot in css px (--hires: 3x) to FILE or /tmp/pwa/shot.png; prints the path
@@ -87,11 +88,12 @@ resolve() { # a portless name, host or url, as a url
     *)
       local host=${1%%/*} path='' base
       [[ $1 == */* ]] && path=/${1#*/}
-      if [[ $host == *.* ]]; then
-        echo "https://$1"
-      else
+      # a dotted name is a worktree's route (ui6.sheep) while portless serves it, a host otherwise
+      if [[ $host != *.* || $(portless list 2>/dev/null) == *"://$host.localhost"[:\ ]* ]]; then
         base=$(portless get "$host" 2>/dev/null) || base=https://$host.localhost
         echo "$base$path"
+      else
+        echo "https://$1"
       fi
       ;;
   esac
