@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# exa: web search and page reading through the Exa API (docs.exa.ai).
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+exa search QUERY [options]   search the web: each result with its most relevant passages
+  -n N              results (default 8, up to 100; over 10 costs more)
+  --type T          auto (default), lite (faster and cheaper), deep (slow, thorough)
+  --domain D        only this site (repeatable; example.com, example.com/docs, *.example.com)
+  --exclude D       never this site (repeatable)
+  --since DATE      published on or after, as 2026-01-31
+  --until DATE      published on or before
+  --category C      company, publication, news, "personal site", "financial report", people
+  --cap CHARS       aim for about CHARS of passages per result (a target: exa can run to double)
+  --fresh           fetch pages live instead of from exa's cache
+
+exa read URL... [options]    the text of pages, fetched by exa: for a site that blocks agent-browser
+  --chars N         cut each page at N characters (default 20000)
+  --fresh           fetch live instead of from exa's cache
+
+exa answer QUESTION          a short answer with its sources
+
+Searching well:
+  - each result carries the passages exa judged relevant, at whatever length it judged
+    useful. no cap by default. --cap is for a loop of many small lookups
+  - search here, then read the good pages whole with `agent-browser read URL`, a separate
+    tool that is free and fetches the live page
+  - write the query as a sentence describing the page you want, not keywords
+  - keep -n small and search again with a sharper query instead of one big search
+  - --type lite for quick lookups in a loop, deep for comparisons across sources
+  - --category company and people can't take --since or --until
+
+--json gives the raw response. -- ends the options, for a query that starts with a dash.
+A search costs about $0.007, a page read $0.001, an answer $0.005; each call's cost goes to stderr.
+The key is $EXA_API_KEY, or the file ~/.config/exa/key.
+EXA_DRY=1 prints the request instead of sending it.
+EOF
+}
+
+die() { echo "exa: $*" >&2; exit 1; }
+
+key=${EXA_API_KEY:-}
+keyfile=${XDG_CONFIG_HOME:-$HOME/.config}/exa/key
+[ -n "$key" ] || { [ -r "$keyfile" ] && key=$(tr -d '[:space:]' <"$keyfile"); } || true
+
+dry=${EXA_DRY:-}
+[ "$dry" != 0 ] || dry=
+
+call() { # call <path> <json body>: prints the response, fails with the API's message
+  local out status
+  if [ -n "$dry" ]; then
+    echo "POST $1 $(jq -c . <<<"$2")"
+    return
+  fi
+  [ -n "$key" ] || die "no key: set EXA_API_KEY or put it in $keyfile"
+  out=$(curl -sS --max-time 120 -w '\n%{http_code}' "https://api.exa.ai$1" \
+    -H "x-api-key: $key" -H 'Content-Type: application/json' -d "$2") || die "request failed"
+  status=${out##*$'\n'}
+  out=${out%$'\n'*}
+  if [ "$status" != 200 ]; then
+    die "HTTP $status: $(jq -r '.error // .message // .' <<<"$out" 2>/dev/null || echo "$out")"
+  fi
+  jq -r '.costDollars.total // empty | "cost: $\(.)"' <<<"$out" >&2 || true
+  printf '%s\n' "$out"
+}
+
+# run <path> <json body>: sets $out to the response. A dry run prints the request and stops.
+run() {
+  out=$(call "$1" "$2")
+  [ -z "$dry" ] || { printf '%s\n' "$out"; exit 0; }
+}
+
+# Option values. value/number <option> <args left, option included> [<value>]
+value() { [ "$2" -ge 2 ] || die "$cmd: $1 needs a value"; }
+number() {
+  value "$1" "$2"
+  [[ $3 =~ ^[1-9][0-9]*$ ]] || die "$cmd: $1 needs a number, not '$3'"
+}
+
+day() { # day <option> <date> <time>: 2026-01-31 becomes a full timestamp; a full one passes through
+  if [[ $2 =~ ^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$ ]]; then
+    echo "$2T$3Z"
+  elif [[ $2 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9:]+)$ ]]; then
+    echo "$2"
+  else
+    die "$cmd: $1 needs a date like 2026-01-31, not '$2'"
+  fi
+}
+
+# One result: its title, then its url, date and author, then the body.
+head='"## \(.title // "(untitled)")",
+  "\(.url)\(if .publishedDate then "  ·  \(.publishedDate[0:10])" else "" end)\(if (.author // "") != "" then "  ·  \(.author)" else "" end)"'
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+json=0 fresh=0
+
+case $cmd in
+  search)
+    n=8 type=auto since='' until='' category='' cap='' query=''
+    include=() exclude=()
+    while [ $# -gt 0 ]; do
+      case $1 in
+        -n) number "$1" $# "${2-}"; n=$2; shift 2 ;;
+        --type) value "$1" $#; type=$2; shift 2 ;;
+        --domain) value "$1" $#; include+=("$2"); shift 2 ;;
+        --exclude) value "$1" $#; exclude+=("$2"); shift 2 ;;
+        --since) value "$1" $#; since=$(day "$1" "$2" 00:00:00); shift 2 ;;
+        --until) value "$1" $#; until=$(day "$1" "$2" 23:59:59); shift 2 ;;
+        --category) value "$1" $#; category=$2; shift 2 ;;
+        --cap) number "$1" $# "${2-}"; cap=$2; shift 2 ;;
+        --fresh) fresh=1; shift ;;
+        --json) json=1; shift ;;
+        --) shift; query=${query:+$query }$*; break ;;
+        -*) die "search: unknown option $1 (a query that starts with a dash goes after --)" ;;
+        *) query=${query:+$query }$1; shift ;;
+      esac
+    done
+    [ -n "$query" ] || die "search: what for?"
+    inc=$(jq -cn '$ARGS.positional' --args ${include[@]+"${include[@]}"})
+    exc=$(jq -cn '$ARGS.positional' --args ${exclude[@]+"${exclude[@]}"})
+    body=$(jq -n --arg q "$query" --arg type "$type" --argjson n "$n" \
+      --arg since "$since" --arg until "$until" --arg category "$category" \
+      --arg cap "$cap" --argjson fresh "$fresh" --argjson inc "$inc" --argjson exc "$exc" \
+      '{query: $q, type: $type, numResults: $n}
+        + (if $inc != [] then {includeDomains: $inc} else {} end)
+        + (if $exc != [] then {excludeDomains: $exc} else {} end)
+        + (if $since != "" then {startPublishedDate: $since} else {} end)
+        + (if $until != "" then {endPublishedDate: $until} else {} end)
+        + (if $category != "" then {category: $category} else {} end)
+        + {contents: ((if $cap != "" then {highlights: {maxCharacters: ($cap | tonumber)}}
+                       else {highlights: true} end)
+                      + (if $fresh == 1 then {maxAgeHours: 0} else {} end))}')
+    run /search "$body"
+    if [ $json = 1 ]; then
+      printf '%s\n' "$out"
+    else
+      jq -r 'if (.results | length) == 0 then "no results"
+             else .results[] | '"$head"', ((.highlights // []) | join("\n\n")), "" end' <<<"$out"
+    fi
+    ;;
+
+  read)
+    chars=20000
+    urls=()
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --chars) number "$1" $# "${2-}"; chars=$2; shift 2 ;;
+        --fresh) fresh=1; shift ;;
+        --json) json=1; shift ;;
+        -*) die "read: unknown option $1" ;;
+        *) urls+=("$1"); shift ;;
+      esac
+    done
+    [ ${#urls[@]} -gt 0 ] || die "read: which url?"
+    body=$(jq -n --argjson chars "$chars" --argjson fresh "$fresh" --args \
+      '{urls: $ARGS.positional, text: {maxCharacters: $chars}}
+       + (if $fresh == 1 then {maxAgeHours: 0} else {} end)' "${urls[@]}")
+    run /contents "$body"
+    if [ $json = 1 ]; then
+      printf '%s\n' "$out"
+    else
+      jq -r --argjson chars "$chars" '.results[] | '"$head"', (.text // ""),
+        (if ((.text // "") | length) >= $chars
+         then "(cut at \($chars) characters: --chars N for more)" else empty end), ""' <<<"$out"
+    fi
+    jq -r '.statuses[]? | select(.status != "success")
+           | "exa: could not read \(.id): \(.error.tag // "error") \(.error.httpStatusCode // "")"' <<<"$out" >&2
+    jq -e 'all(.statuses[]?; .status == "success")' <<<"$out" >/dev/null || exit 1
+    ;;
+
+  answer)
+    query=''
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --json) json=1; shift ;;
+        --) shift; query=${query:+$query }$*; break ;;
+        -*) die "answer: unknown option $1 (it takes only --json)" ;;
+        *) query=${query:+$query }$1; shift ;;
+      esac
+    done
+    [ -n "$query" ] || die "answer: what's the question?"
+    run /answer "$(jq -n --arg q "$query" '{query: $q}')"
+    if [ $json = 1 ]; then
+      printf '%s\n' "$out"
+    else
+      jq -r '(.answer // "no answer"), "", (.citations // [] | to_entries[]
+             | "[\(.key + 1)] \(.value.title // "(untitled)")  \(.value.url)")' <<<"$out"
+    fi
+    ;;
+
+  '' | -h | --help | help) usage ;;
+  *) die "unknown command $cmd (try exa --help)" ;;
+esac

@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+# pwa: see and poke a page the way its installed iPhone home-screen app shows it, in WebKit.
+#
+# An installed app with viewport-fit=cover fills the screen, under the status bar and the home
+# indicator, and iOS says how much of each edge is covered through env(safe-area-inset-*).
+# Playwright's WebKit can set none of that (nor display-mode, navigator.standalone or the touch
+# points), so this rewrites what the server sends, fakes the rest in an init script, and draws the
+# hardware over the page. The 17 Pro's numbers match screenshots from keaton's phone.
+set -euo pipefail
+
+pw=/opt/homebrew/bin/playwright-cli # brew's: run-code, -s sessions, open --device
+session=${PWA_SESSION:-pwa} # parallel agents each take their own
+export PLAYWRIGHT_MCP_OUTPUT_DIR=/tmp/pwa # its snapshots and logs land here, not in the cwd
+
+usage() {
+  cat <<'EOF'
+pwa PAGE [--device pro|15] [--sw]   open PAGE as its installed iPhone app, in the playwright-cli session `pwa`
+  PAGE         a portless app and path: sheep/sheep/ is https://sheep.localhost/sheep/ (`portless get`
+               adds the port), or a url, or a host like keatonelvins.com/sheep/
+  --device     pro: iPhone 17 Pro (default, checked against the real phone); 15: iPhone 15 (unverified)
+  --sw         leave the page's service worker on (see below)
+pwa shot [FILE] [--hires|--full-page]   screenshot in css px (--hires: 3x) to FILE or /tmp/pwa/shot.png; prints the path
+pwa eval|click|fill|type|press|snapshot|goto|reload|console|close ...   the same in the session
+  anything else: /opt/homebrew/bin/playwright-cli -s=$PWA_SESSION <command> (default pwa)
+
+What the page sees, on the 17 Pro: a 402x874 window at 3x, touch, env(safe-area-inset-*) 62 top and
+34 bottom, (display-mode: standalone), navigator.standalone, maxTouchPoints 5, platform iPhone, and
+100svh = 812px, the screen less the status bar (dvh, lvh and vh follow the 874 window). On top:
+status bar, Dynamic Island, home indicator and rounded corners, which take no clicks and stay out of
+snapshots. With apple-mobile-web-app-status-bar-style black-translucent, iOS 26 blurs the top of the
+page, fully over the safe area and fading out 36px below it, and picks dark or light ink from what's
+under it: pwa draws the blur and samples the ink at every shot. Both are fitted to one daytime
+screenshot from keaton's phone (dark ink over green), so light ink over a dark page is a guess.
+Reportedly iOS 26 also blurs below the default style's opaque bar, and a fixed, full-width box with a
+background on the top edge swaps the blur for its colour; pwa models neither. Otherwise the ink
+follows the style and the color scheme. This assumes viewport-fit=cover and warns when the page lacks
+it. This view always fills the screen, but iOS 26 lays an installed app out one status bar short
+(innerHeight, visualViewport and 100dvh 812, a blank band at the bottom) while the page is shorter
+than the screen (WebKit bug 313800): sheep's style.css has the fix.
+
+The safe areas, display-mode in CSS and svh are rewritten into the HTML, CSS and JS as they load, so
+the service worker is off by default and every load comes from the server. With --sw it registers and
+caches, but its own fetches skip the rewriting, so its cache holds the raw files (safe areas 0, CSS
+display-mode browser). In testing it never took over the page's loads while the rewriting was on, so
+pages still came from the server: use --sw to test registering and caching, not offline.
+
+`pwa PAGE` starts a fresh browser, so a login is gone; `pwa goto PAGE` keeps the session.
+EOF
+}
+
+die() { echo "pwa: $*" >&2; exit 1; }
+json() { jq -n --arg v "$1" '$v'; }
+run() { # run <js>: runs `async page => { <js> }` in the session and sets $out to what it returns
+  local raw
+  # the last hop of a redirect never reaches the rewriting, so load() loads where it lands again
+  raw=$("$pw" -s="$session" --raw run-code "async page => {
+    const load = async url => { if ((await page.goto(url))?.request().redirectedFrom()) await page.goto(page.url()); };
+    $1
+  }" 2>&1) && out=$(jq -er . <<<"$raw" 2>/dev/null) && return
+  out=$raw
+  return 1
+}
+
+# Playwright's WebKit draws no backdrop-filter, so a shot first hands the hardware what's under its top
+# edge (with the hardware hidden), and the hardware blurs it and picks the ink from it
+sample='const sample = async () => {
+    const strip = await page.evaluate(() => {
+      const hw = document.querySelector("pwa-hardware");
+      if (!hw?.dataset.strip) return 0;
+      hw.style.visibility = "hidden";
+      return Number(hw.dataset.strip);
+    });
+    if (!strip) return;
+    const png = await page.screenshot({ clip: { x: 0, y: 0, width: page.viewportSize().width, height: strip } });
+    await page.evaluate(async b64 => {
+      const hw = document.querySelector("pwa-hardware");
+      const bmp = await createImageBitmap(new Blob([Uint8Array.from(atob(b64), c => c.charCodeAt(0))]));
+      hw.dispatchEvent(new CustomEvent("pwa:edge", { detail: bmp }));
+      hw.style.visibility = "";
+    }, png.toString("base64"));
+  };'
+
+resolve() { # a portless name, host or url, as a url
+  case $1 in
+    *://* | about:*) echo "$1" ;;
+    localhost* | 127.0.0.1*) echo "http://$1" ;;
+    *)
+      local host=${1%%/*} path='' base
+      [[ $1 == */* ]] && path=/${1#*/}
+      if [[ $host == *.* ]]; then
+        echo "https://$1"
+      else
+        base=$(portless get "$host" 2>/dev/null) || base=https://$host.localhost
+        echo "$base$path"
+      fi
+      ;;
+  esac
+}
+
+case ${1:-} in
+  '') usage >&2; exit 2 ;;
+  -h | --help | help) usage; exit ;;
+  shot)
+    shift
+    file=/tmp/pwa/shot.png
+    if [ $# -gt 0 ] && [[ $1 != -* ]]; then file=$1; shift; fi
+    [[ $file == /* ]] || file=$PWD/$file
+    mkdir -p "$(dirname "$file")"
+    run "$sample await sample(); return true;" || die "$out"
+    out=$("$pw" -s="$session" screenshot --filename="$file" "$@" 2>&1) || die "$out"
+    [ -s "$file" ] || die "$out"
+    echo "$file"
+    exit
+    ;;
+  goto)
+    [ $# -ge 2 ] || die "goto where?"
+    run "await load($(json "$(resolve "$2")")); return page.url();" || die "$out"
+    echo "pwa: $out"
+    exit
+    ;;
+  eval | click | fill | type | press | snapshot | reload | console | close)
+    exec "$pw" -s="$session" "$@"
+    ;;
+esac
+
+device=pro sw=false page=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --device) [ $# -ge 2 ] || die "--device needs a name"; device=$2; shift 2 ;;
+    --sw) sw=true; shift ;;
+    -*) die "unknown option $1 (pwa --help)" ;;
+    *) [ -z "$page" ] || die "one page at a time"; page=$1; shift ;;
+  esac
+done
+[ -n "$page" ] || die "which page? (pwa --help)"
+
+# The devices: screen in css px, safe areas, corner radius, and Playwright's descriptor for the
+# rest (3x, touch, user agent, screen.*). The island, status bar and home indicator sit where they
+# do on a 17 Pro screenshot, relative to the screen's centre and edges.
+case $device in
+  pro) name='iPhone 17 Pro' spec='{"w":402,"h":874,"top":62,"bottom":34,"radius":55}' ;; # checked against the real phone
+  15) name='iPhone 15' spec='{"w":393,"h":852,"top":59,"bottom":34,"radius":55}' ;; # unverified
+  *) die "unknown device $device (pro, 15)" ;;
+esac
+url=$(resolve "$page")
+
+js=$(cat <<'EOF'
+  const small = D.h - D.top; // svh: an installed app's small viewport is the screen less the status bar
+  const insets = { top: D.top, right: 0, bottom: D.bottom, left: 0 };
+  const env = /env\(\s*safe-area-inset-(top|right|bottom|left)\s*(?:,[^()]*(?:\([^()]*\)[^()]*)*)?\)/g;
+  const mode = /\(\s*display-mode\s*:\s*([a-z-]+)\s*\)/g;
+  const units = /(?<![\w.])(\d*\.?\d+)sv(?:h|b|max)\b/g;
+  const rewrite = text => text
+    .replace(env, (_, side) => insets[side] + 'px')
+    .replace(mode, (_, m) => m === 'standalone' ? '(min-width: 0px)' : '(max-width: 0px)')
+    .replace(units, (_, n) => +(n * small / 100).toFixed(2) + 'px');
+  const ctx = page.context(), missed = new Set();
+  await ctx.route('**/*', async route => {
+    const req = route.request();
+    if (req.method() !== 'GET' || !['document', 'stylesheet', 'script'].includes(req.resourceType())) return route.fallback();
+    // a redirect is left to the browser, so the page keeps its own url and relative links
+    const res = await route.fetch({ maxRedirects: 0 }).catch(e => {
+      missed.add(`${new URL(req.url()).host}: ${e.message.split('\n')[0]}`);
+      return null;
+    });
+    if (!res || res.status() >= 300 && res.status() < 400) return route.continue();
+    if (!/html|css|javascript/.test(res.headers()['content-type'] || '')) return route.fulfill({ response: res });
+    return route.fulfill({ response: res, body: rewrite(await res.text()) });
+  });
+  await ctx.addInitScript(({ D, sw }) => {
+    const fake = (key, value) => Object.defineProperty(Navigator.prototype, key, { get: () => value, configurable: true });
+    fake('standalone', true);
+    fake('maxTouchPoints', 5);
+    fake('platform', 'iPhone');
+    const mm = window.matchMedia.bind(window);
+    window.matchMedia = q => mm(String(q).replace(/\(\s*display-mode\s*:\s*([a-z-]+)\s*\)/g,
+      (_, m) => m === 'standalone' ? '(min-width: 0px)' : '(max-width: 0px)'));
+    // Playwright's serviceWorkers: 'block' doesn't stop one in WebKit, so registering never finishes
+    if (!sw && navigator.serviceWorker) navigator.serviceWorker.register = () => new Promise(() => {});
+    if (window !== window.top) return;
+    // The hardware, in a closed shadow root so the page's CSS can't reach it. Over black-translucent the
+    // top edge blurs, fully over the safe area and fading out 36px below, and the ink is dark or light
+    // from the luminance there (WCAG's crossover, 0.179, fits the one phone screenshot). Over black the ink is white,
+    // otherwise dark on a light page and light on a dark one.
+    const host = document.createElement('pwa-hardware');
+    host.setAttribute('aria-hidden', 'true');
+    const strip = D.top + 36;
+    host.dataset.strip = strip;
+    host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;overflow:hidden';
+    const root = host.attachShadow({ mode: 'closed' });
+    root.innerHTML = `<style>
+      div, canvas { position: absolute; }
+      .edge { top: 0; left: 0; width: ${D.w}px; height: ${strip}px; display: var(--edge); }
+      .time { top: 21px; left: 0; width: ${D.w / 2 - 70}px; text-align: center; font: 600 17px -apple-system, system-ui, sans-serif; color: var(--ink); }
+      .battery { top: 23px; right: ${D.w / 2 - 140}px; width: 27px; height: 13px; border-radius: 4px; background: var(--ink); }
+      .island { top: 11px; left: 50%; width: 125px; height: 37px; margin-left: -62.5px; border-radius: 19px; background: #000; }
+      .home { bottom: 8px; left: 50%; width: 134px; height: 5px; margin-left: -67px; border-radius: 3px; background: var(--ink); }
+      .corners { inset: 0; border-radius: ${D.radius}px; box-shadow: 0 0 0 ${D.radius}px #000; }
+    </style><canvas class="edge"></canvas><div class="time">9:41</div><div class="battery"></div><div class="island"></div><div class="home"></div><div class="corners"></div>`;
+    const edge = root.querySelector('.edge');
+    const dark = mm('(prefers-color-scheme: dark)');
+    let luma;
+    const paint = () => {
+      const style = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.content || 'default';
+      const clear = style === 'black-translucent';
+      host.style.setProperty('--edge', clear ? 'block' : 'none');
+      const light = clear && luma !== undefined ? luma <= 0.179 : style !== 'default' || dark.matches;
+      host.style.setProperty('--ink', light ? '#fff' : '#000');
+    };
+    // three box blurs make a gaussian, faded out under the safe area as 1 - depth², the phone's curve
+    const box = (src, dst, w, h, b, across) => {
+      const n = across ? w : h, step = across ? 4 : w * 4, jump = across ? w * 4 : 4;
+      for (let l = 0; l < (across ? h : w); l++) {
+        for (let c = 0; c < 4; c++) {
+          const at = i => src[l * jump + Math.min(n - 1, Math.max(0, i)) * step + c];
+          let sum = 0;
+          for (let i = -b; i <= b; i++) sum += at(i);
+          for (let i = 0; i < n; i++) {
+            dst[l * jump + i * step + c] = sum / (2 * b + 1);
+            sum += at(i + b + 1) - at(i - b);
+          }
+        }
+      }
+    };
+    host.addEventListener('pwa:edge', ({ detail: bmp }) => {
+      const { width: w, height: h } = bmp;
+      const k = h / strip;
+      const g = edge.getContext('2d');
+      edge.width = w;
+      edge.height = h;
+      g.drawImage(bmp, 0, 0);
+      const img = g.getImageData(0, 0, w, h);
+      const t = new Uint8ClampedArray(img.data.length);
+      for (let pass = 0; pass < 3; pass++) {
+        box(img.data, t, w, h, Math.round(24 * k), true);
+        box(t, img.data, w, h, Math.round(24 * k), false);
+      }
+      const rgb = [0, 0, 0];
+      for (let y = 0; y < h; y++) {
+        const depth = Math.max(0, (y / k - D.top) / (strip - D.top));
+        for (let x = y * w * 4; x < (y + 1) * w * 4; x += 4) {
+          img.data[x + 3] = 255 * (1 - depth ** 2);
+          if (!depth) for (let c = 0; c < 3; c++) rgb[c] += img.data[x + c];
+        }
+      }
+      g.clearRect(0, 0, w, h);
+      g.putImageData(img, 0, 0);
+      const lin = v => (v /= 255 * w * Math.ceil(D.top * k)) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      luma = 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+      paint();
+    });
+    dark.addEventListener('change', paint);
+    const add = () => { paint(); document.documentElement.append(host); };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', add);
+    else add();
+  }, { D, sw });
+  await page.setViewportSize({ width: D.w, height: D.h });
+  await load(url);
+  const meta = await page.evaluate(() => {
+    const content = name => document.querySelector(`meta[name="${name}"]`)?.content || '';
+    return { viewport: content('viewport'), style: content('apple-mobile-web-app-status-bar-style') || 'default' };
+  });
+  return [
+    `${page.url()} as ${name}: ${D.w}x${D.h} at 3x, safe areas ${D.top} top and ${D.bottom} bottom, svh ${small}px`,
+    `status bar ${meta.style}, service worker ${sw ? 'on (cached loads skip the rewriting)' : 'off'}`,
+    ...(/viewport-fit\s*=\s*cover/.test(meta.viewport) ? [] :
+      ['WARNING: no viewport-fit=cover, so the real app keeps this page inside the safe areas and this view is wrong']),
+    ...[...missed].map(m => `WARNING: a load went through unrewritten (safe areas 0 there), ${m}`),
+  ].join('\n');
+EOF
+)
+js="const D = $spec, name = $(json "$name"), url = $(json "$url"), sw = $sw;
+$js"
+
+# WebKit trusts portless's local CA through the keychain, but the rewriting fetches from node, which
+# needs it handed over (NODE_USE_SYSTEM_CA doesn't reach it)
+ca=${PORTLESS_STATE_DIR:-$HOME/.portless}/ca.pem
+if [ -r "$ca" ] && [ -z "${NODE_EXTRA_CA_CERTS:-}" ]; then export NODE_EXTRA_CA_CERTS=$ca; fi
+mkdir -p "$PLAYWRIGHT_MCP_OUTPUT_DIR"
+"$pw" -s="$session" close >/dev/null 2>&1 || true
+"$pw" -s="$session" open about:blank --browser webkit --device "$name" >/dev/null
+if ! run "$js"; then
+  "$pw" -s="$session" close >/dev/null 2>&1 || true
+  die "couldn't open $url: $out"
+fi
+while IFS= read -r line; do echo "pwa: $line"; done <<<"$out"
+echo "pwa: next, pwa shot, pwa eval|click|snapshot ..., pwa close when done"
