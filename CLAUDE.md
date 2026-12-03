@@ -4,13 +4,13 @@ machines (tailnet gorgon-bonito.ts.net):
 - flatland: ubuntu box (retiring once tock arrives; see ~/os/os.md)
 - tock: mac mini (incoming, not live yet)
 
-rex + portless:
-- new rex tab for dev servers using portless: `https://<project>.localhost` (active routes at `https://portless.localhost` or `portless list --json`)
+portless (dev server manager):
+- active routes at `https://portless.localhost` or `portless list --json`
 - prefer bare `portless` from the project dir (runs `dev` with worktree-aware `https://<branch>.<project>.localhost`), or `portless run <cmd>` for a custom command; explicit `portless <name> <cmd>` skips worktree naming
 - add `--tailscale` to share on all devices at `https://<machine>.gorgon-bonito.ts.net` (or `--tailscale-port <port>` if 443 is taken; `--tailscale-service` on tagged hosts)
 - sibling Node tools (playwright, vitest, scripts) hitting `.localhost` can load the local CA with `eval "$(portless env)"`
 - stop a dev server by its own pid or ctrl-c its rex tab (`pkill -f` can take down the proxy); `portless prune` cleans up crashed routes/shares
-- proxy runs on 443 without sudo (`portless proxy start --unprivileged --https`, remembered across restarts; on an always-on host, `sudo portless service install`)
+- proxy runs unprivileged on 443 for milo (`portless proxy start --unprivileged --https`), tock gets `sudo portless service install`
 
 web:
 - search: `exa search` (`~/os/harness/exa`, run `exa --help`)
