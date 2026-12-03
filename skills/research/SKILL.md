@@ -32,10 +32,11 @@ curl -s "https://hn.algolia.com/api/v1/search?query=$(jq -rn --arg q 'QUERY' '$q
 Use the official API through `xurl`, which is already signed in. It covers the last 7 days and charges $0.005 per post returned, so keep `max_results` at 10-20 (the minimum is 10).
 ```sh
 q=$(jq -rn --arg q '"exact phrase" more words -is:retweet -is:reply lang:en' '$q|@uri')
-xurl --auth app "/2/tweets/search/recent?query=$q&max_results=10&sort_order=relevancy&tweet.fields=created_at,public_metrics&expansions=author_id&user.fields=username" \
-  | jq -r '(.includes.users // [] | map({(.id): .username}) | add) as $u | if .data then .data[] | "\(.created_at[:10])\t♥\(.public_metrics.like_count) 💬\(.public_metrics.reply_count)\t@\($u[.author_id])\t\(.text | gsub("\\s+";" "))\thttps://x.com/\($u[.author_id])/status/\(.id)" else (.errors // .detail // .meta // .) end'
+xurl --auth app "/2/tweets/search/recent?query=$q&max_results=10&sort_order=relevancy&tweet.fields=created_at,public_metrics" \
+  | jq -r 'if .data then .data[] | "\(.created_at[:10])\t♥\(.public_metrics.like_count) 💬\(.public_metrics.reply_count)\t\(.text | gsub("\\s+";" "))\thttps://x.com/i/status/\(.id)" else (.errors // .detail // .meta // .) end'
 ```
 - Drop `sort_order=relevancy` to get the newest posts first.
+- Results leave out the author. For a post worth citing, get the handle for free with `curl -s https://api.fxtwitter.com/status/ID | jq -r .tweet.author.screen_name`. Adding `expansions=author_id` bills $0.010 per author, which triples the cost.
 - `from:handle` finds someone's own posts, and `conversation_id:ID` finds the replies to a post (drop `-is:reply` and `lang:en` for that).
 - For posts older than 7 days, use WebSearch with `allowed_domains: ["x.com"]`.
 
