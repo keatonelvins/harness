@@ -8,22 +8,27 @@ exa search QUERY [opts]   results with their most relevant passages (~$0.007)
   --type T       auto (default) | lite: fast and cheap, for loops | deep: slow, for comparing sources
   --domain D     only this site, repeatable: example.com, example.com/docs, *.example.com
   --exclude D    never this site, repeatable
-  --since DATE   published on or after, as 2026-01-31; not with --category company or people
+  --since DATE   published on or after, as 2026-01-31. drops undated pages, so for "recent" put the
+                 year in the query instead. not with --category company or people
   --until DATE   published on or before; same
-  --category C   company, publication, news, "personal site", "financial report", people
+  --category C   only this kind: company, publication, news, "personal site", "financial report", people
+  --objective T  what the search is for: which pages should rank first, which to skip, what to pull out
   --cap CHARS    about CHARS of passages per result (exa can run to double); uncapped by default,
                  cap only a loop of many small lookups
-  --fresh        fetch live, not from exa's cache
+  --fresh        refetch pages that change (prices, docs), not from exa's cache. not a recency filter
 exa read URL... [opts]    page text (~$0.001 a page), for a site that blocks agent-browser
   --chars N      cut each page at N characters (default 20000)
   --fresh        fetch live
 exa answer QUESTION       a short answer with its sources (~$0.005)
 
 all: --json for the raw response; -- before a query that starts with a dash; cost goes to stderr;
-key from $EXA_API_KEY or ~/.config/exa/key; EXA_DRY=1 prints the request instead of sending it
+EXA_DRY=1 prints the request instead of sending it
 
-query: a sentence describing the page you want, not keywords. keep -n small and search again sharper
-rather than one big search. read the good hits whole with `agent-browser read URL` (free, live).
+query: a sentence describing the page you want, not keywords. name what you want: "avoid X" pulls in X.
+"quote" a phrase to favor pages containing it. when an official source should settle it, start with
+"Prefer a specific primary or official answer page." (not for how-tos or quick facts).
+keep -n small and search again sharper rather than one big search: a deeper --type won't fix a vague
+query. read the good hits whole with `agent-browser read URL` (free, live).
 EOF
 }
 
@@ -92,7 +97,7 @@ json=0 fresh=0
 
 case $cmd in
   search)
-    n=8 type=auto since='' until='' category='' cap='' query=''
+    n=8 type=auto since='' until='' category='' objective='' cap='' query=''
     include=() exclude=()
     while [ $# -gt 0 ]; do
       case $1 in
@@ -103,6 +108,7 @@ case $cmd in
         --since) value "$1" $#; since=$(day "$1" "$2" 00:00:00); shift 2 ;;
         --until) value "$1" $#; until=$(day "$1" "$2" 23:59:59); shift 2 ;;
         --category) value "$1" $#; category=$2; shift 2 ;;
+        --objective) value "$1" $#; objective=$2; shift 2 ;;
         --cap) number "$1" $# "${2-}"; cap=$2; shift 2 ;;
         --fresh) fresh=1; shift ;;
         --json) json=1; shift ;;
@@ -115,7 +121,7 @@ case $cmd in
     inc=$(json_array ${include[@]+"${include[@]}"})
     exc=$(json_array ${exclude[@]+"${exclude[@]}"})
     body=$(jq -n --arg q "$query" --arg type "$type" --argjson n "$n" \
-      --arg since "$since" --arg until "$until" --arg category "$category" \
+      --arg since "$since" --arg until "$until" --arg category "$category" --arg objective "$objective" \
       --arg cap "$cap" --argjson fresh "$fresh" --argjson inc "$inc" --argjson exc "$exc" \
       '{query: $q, type: $type, numResults: $n}
         + (if $inc != [] then {includeDomains: $inc} else {} end)
@@ -123,6 +129,7 @@ case $cmd in
         + (if $since != "" then {startPublishedDate: $since} else {} end)
         + (if $until != "" then {endPublishedDate: $until} else {} end)
         + (if $category != "" then {category: $category} else {} end)
+        + (if $objective != "" then {objective: $objective} else {} end)
         + {contents: ((if $cap != "" then {highlights: {maxCharacters: ($cap | tonumber)}}
                        else {highlights: true} end)
                       + (if $fresh == 1 then {maxAgeHours: 0} else {} end))}')
