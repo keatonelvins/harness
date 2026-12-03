@@ -9,11 +9,11 @@ usage() {
   cat <<'EOF'
 pwa PAGE [--device pro|15] [--sw]   open PAGE as its installed iPhone app (WebKit) in playwright-cli
                                     session $PWA_SESSION (default pwa; one per parallel agent)
-  PAGE       portless route (sheep/?x=1 is https://sheep.localhost:1355/?x=1; worktree ui6.sheep/),
+  PAGE       portless route (sheep/?x=1 is https://sheep.localhost/?x=1; worktree ui6.sheep/),
              url, or host/path. a fresh browser, so a login is gone (pwa goto keeps it)
   --device   pro: iPhone 17 Pro (default, checked against the real phone) | 15: iPhone 15 (unverified)
   --sw       keep the page's service worker on (see service worker)
-pwa shot [FILE] [--hires|--full-page]   css px (--hires 3x) to FILE or /tmp/pwa/shot.png; prints path
+pwa shot [FILE] [--hires|--full-page]   css px (--hires 3x) to FILE or /tmp/pwa/$PWA_SESSION.png; prints path
 pwa goto PAGE                           navigate in the session
 pwa eval|click|fill|type|press|snapshot|reload|console|close ...   via playwright-cli -s=$PWA_SESSION
   anything else: playwright-cli -s=$PWA_SESSION yourself
@@ -41,13 +41,19 @@ EOF
 die() { echo "pwa: $*" >&2; exit 1; }
 json() { jq -n --arg v "$1" '$v'; }
 run() {
-  local raw
+  local raw errfile err rc=0
+  errfile=$(mktemp "${TMPDIR:-/tmp}/pwa-err.XXXXXX")
   # the last hop of a redirect never reaches the rewriting, so load() loads where it lands again
   raw=$("$pw" -s="$session" --raw run-code "async page => {
     const load = async url => { if ((await page.goto(url))?.request().redirectedFrom()) await page.goto(page.url()); };
     $1
-  }" 2>&1) && out=$(jq -er . <<<"$raw" 2>/dev/null) && return
-  out=$raw
+  }" 2>"$errfile") || rc=$?
+  err=$(cat "$errfile")
+  rm -f "$errfile"
+  if [ "$rc" -eq 0 ] && [ -n "$raw" ] && out=$(jq -r 'if type == "string" then . else tojson end' <<<"$raw" 2>/dev/null); then
+    return 0
+  fi
+  out=${raw:+$raw$'\n'}$err
   return 1
 }
 
@@ -55,7 +61,7 @@ run() {
 sample='const sample = async () => {
     const strip = await page.evaluate(() => {
       const hw = document.querySelector("pwa-hardware");
-      if (!hw?.dataset.strip) return 0;
+      if (!hw?.dataset.strip || hw.dataset.clear !== "1") return 0;
       hw.style.visibility = "hidden";
       return Number(hw.dataset.strip);
     });
@@ -72,13 +78,19 @@ sample='const sample = async () => {
 resolve() {
   case $1 in
     *://* | about:*) echo "$1" ;;
-    localhost* | 127.0.0.1*) echo "http://$1" ;;
+    localhost | localhost:* | localhost/* | 127.0.0.1 | 127.0.0.1:* | 127.0.0.1/*) echo "http://$1" ;;
     *)
-      local host=${1%%/*} path='' base
-      [[ $1 == */* ]] && path=/${1#*/}
+      local host=${1%%[/?#]*} rest=${1#"${1%%[/?#]*}"} path='' base
+      case $rest in
+        '') ;;
+        /*) path=$rest ;;
+        *) path=/$rest ;;
+      esac
       # a dotted name is a worktree's route (ui6.sheep) while portless serves it, a host otherwise
-      if [[ $host != *.* || $(portless list 2>/dev/null) == *"://$host.localhost"[:\ ]* ]]; then
+      if [[ $host != *.* ]]; then
         base=$(portless get "$host" 2>/dev/null) || base=https://$host.localhost
+        echo "$base$path"
+      elif base=$(portless list --json 2>/dev/null | jq -er --arg h "$host.localhost" 'first(.routes[] | select(.hostname == $h) | .url) // empty'); then
         echo "$base$path"
       else
         echo "https://$1"
@@ -92,12 +104,29 @@ case ${1:-} in
   -h | --help | help) usage; exit ;;
   shot)
     shift
-    file=/tmp/pwa/shot.png
-    if [ $# -gt 0 ] && [[ $1 != -* ]]; then file=$1; shift; fi
+    file=/tmp/pwa/$session.png
+    full_page=0
+    shot_args=()
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --full-page) full_page=1; shot_args+=("$1"); shift ;;
+        -*) shot_args+=("$1"); shift ;;
+        *) file=$1; shift ;;
+      esac
+    done
     [[ $file == /* ]] || file=$PWD/$file
     mkdir -p "$(dirname "$file")"
     run "$sample await sample(); return true;" || die "$out"
-    out=$("$pw" -s="$session" screenshot --filename="$file" "$@" 2>&1) || die "$out"
+    if [ "$full_page" -eq 1 ]; then
+      run 'await page.evaluate(() => document.querySelector("pwa-hardware")?.style.setProperty("--chrome", "none")); return true;' || true
+    fi
+    out=$("$pw" -s="$session" screenshot --filename="$file" ${shot_args[@]+"${shot_args[@]}"} 2>&1) || {
+      [ "$full_page" -eq 1 ] && run 'await page.evaluate(() => document.querySelector("pwa-hardware")?.style.removeProperty("--chrome")); return true;' || true
+      die "$out"
+    }
+    if [ "$full_page" -eq 1 ]; then
+      run 'await page.evaluate(() => document.querySelector("pwa-hardware")?.style.removeProperty("--chrome")); return true;' || true
+    fi
     [ -s "$file" ] || die "$out"
     echo "$file"
     exit
@@ -136,7 +165,7 @@ js=$(cat <<'EOF'
   const insets = { top: D.top, right: 0, bottom: D.bottom, left: 0 };
   const env = /env\(\s*safe-area-inset-(top|right|bottom|left)\s*(?:,[^()]*(?:\([^()]*\)[^()]*)*)?\)/g;
   const mode = /\(\s*display-mode\s*:\s*([a-z-]+)\s*\)/g;
-  const units = /(?<![\w.])(\d*\.?\d+)sv(?:h|b|max)\b/g;
+  const units = /(?<![\w.-])(\d*\.?\d+)sv(?:h|b|max)\b/g;
   const rewrite = text => text
     .replace(env, (_, side) => insets[side] + 'px')
     .replace(mode, (_, m) => m === 'standalone' ? '(min-width: 0px)' : '(max-width: 0px)')
@@ -144,14 +173,14 @@ js=$(cat <<'EOF'
   const ctx = page.context(), missed = new Set();
   await ctx.route('**/*', async route => {
     const req = route.request();
-    if (req.method() !== 'GET' || !['document', 'stylesheet', 'script'].includes(req.resourceType())) return route.fallback();
+    if (req.method() !== 'GET' || !['document', 'stylesheet'].includes(req.resourceType())) return route.fallback();
     // a redirect is left to the browser, so the page keeps its own url and relative links
     const res = await route.fetch({ maxRedirects: 0 }).catch(e => {
       missed.add(`${new URL(req.url()).host}: ${e.message.split('\n')[0]}`);
       return null;
     });
     if (!res || res.status() >= 300 && res.status() < 400) return route.continue();
-    if (!/html|css|javascript/.test(res.headers()['content-type'] || '')) return route.fulfill({ response: res });
+    if (!/html|css/.test(res.headers()['content-type'] || '')) return route.fulfill({ response: res });
     return route.fulfill({ response: res, body: rewrite(await res.text()) });
   });
   await ctx.addInitScript(({ D, sw }) => {
@@ -162,8 +191,11 @@ js=$(cat <<'EOF'
     const mm = window.matchMedia.bind(window);
     window.matchMedia = q => mm(String(q).replace(/\(\s*display-mode\s*:\s*([a-z-]+)\s*\)/g,
       (_, m) => m === 'standalone' ? '(min-width: 0px)' : '(max-width: 0px)'));
-    // Playwright's serviceWorkers: 'block' doesn't stop one in WebKit, so registering never finishes
-    if (!sw && navigator.serviceWorker) navigator.serviceWorker.register = () => new Promise(() => {});
+    // Playwright's serviceWorkers: 'block' doesn't stop one in WebKit, so stub a no-op registration
+    if (!sw && navigator.serviceWorker) {
+      const noop = { scope: '/', installing: null, waiting: null, active: null, update: async () => undefined, unregister: async () => true, addEventListener() {}, removeEventListener() {} };
+      navigator.serviceWorker.register = async () => noop;
+    }
     if (window !== window.top) return;
     // closed shadow root, so the page's CSS can't reach it
     const host = document.createElement('pwa-hardware');
@@ -178,8 +210,8 @@ js=$(cat <<'EOF'
       .time { top: 21px; left: 0; width: ${D.w / 2 - 70}px; text-align: center; font: 600 17px -apple-system, system-ui, sans-serif; color: var(--ink); }
       .battery { top: 23px; right: ${D.w / 2 - 140}px; width: 27px; height: 13px; border-radius: 4px; background: var(--ink); }
       .island { top: 11px; left: 50%; width: 125px; height: 37px; margin-left: -62.5px; border-radius: 19px; background: #000; }
-      .home { bottom: 8px; left: 50%; width: 134px; height: 5px; margin-left: -67px; border-radius: 3px; background: var(--ink); }
-      .corners { inset: 0; border-radius: ${D.radius}px; box-shadow: 0 0 0 ${D.radius}px #000; }
+      .home { bottom: 8px; left: 50%; width: 134px; height: 5px; margin-left: -67px; border-radius: 3px; background: var(--ink); display: var(--chrome, block); }
+      .corners { inset: 0; border-radius: ${D.radius}px; box-shadow: 0 0 0 ${D.radius}px #000; display: var(--chrome, block); }
     </style><canvas class="edge"></canvas><div class="time">9:41</div><div class="battery"></div><div class="island"></div><div class="home"></div><div class="corners"></div>`;
     const edge = root.querySelector('.edge');
     const dark = mm('(prefers-color-scheme: dark)');
@@ -187,6 +219,7 @@ js=$(cat <<'EOF'
     const paint = () => {
       const style = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.content || 'default';
       const clear = style === 'black-translucent';
+      host.dataset.clear = clear ? '1' : '0';
       host.style.setProperty('--edge', clear ? 'block' : 'none');
       const light = clear && luma !== undefined ? luma <= 0.179 : style !== 'default' || dark.matches; // WCAG's crossover fits the phone
       host.style.setProperty('--ink', light ? '#fff' : '#000');
@@ -219,8 +252,10 @@ js=$(cat <<'EOF'
         box(t, img.data, w, h, Math.round(24 * k), false);
       }
       const rgb = [0, 0, 0];
+      let rows = 0;
       for (let y = 0; y < h; y++) {
         const depth = Math.max(0, (y / k - D.top) / (strip - D.top));
+        if (!depth) rows++;
         for (let x = y * w * 4; x < (y + 1) * w * 4; x += 4) {
           img.data[x + 3] = 255 * (1 - depth ** 2); // the phone's fade
           if (!depth) for (let c = 0; c < 3; c++) rgb[c] += img.data[x + c];
@@ -228,7 +263,7 @@ js=$(cat <<'EOF'
       }
       g.clearRect(0, 0, w, h);
       g.putImageData(img, 0, 0);
-      const lin = v => (v /= 255 * w * Math.ceil(D.top * k)) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      const lin = v => (v /= 255 * w * (rows || 1)) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
       luma = 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
       paint();
     });
@@ -256,8 +291,7 @@ js="const D = $spec, name = $(json "$name"), url = $(json "$url"), sw = $sw;
 $js"
 
 # the rewriting fetches from node, which needs portless's CA handed over (NODE_USE_SYSTEM_CA doesn't reach it)
-ca=${PORTLESS_STATE_DIR:-$HOME/.portless}/ca.pem
-if [ -r "$ca" ] && [ -z "${NODE_EXTRA_CA_CERTS:-}" ]; then export NODE_EXTRA_CA_CERTS=$ca; fi
+eval "$(portless env 2>/dev/null)" || true
 mkdir -p "$PLAYWRIGHT_MCP_OUTPUT_DIR"
 "$pw" -s="$session" close >/dev/null 2>&1 || true
 "$pw" -s="$session" open about:blank --browser webkit --device "$name" >/dev/null
