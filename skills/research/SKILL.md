@@ -29,7 +29,9 @@ curl -s "https://hn.algolia.com/api/v1/search?query=$(jq -rn --arg q 'QUERY' '$q
 
 ## X
 
-Use the official API through `xurl`, which is already signed in. It covers the last 7 days and charges $0.005 per post returned, so keep `max_results` at 10-20 (the minimum is 10).
+Two indexes; pick by age:
+- Any age, the posts that got traction: WebSearch with `allowed_domains: ["x.com"]`. Titles carry the author and text but no date, and it misses about the last day (`extended` doesn't help). Skip `x.com/i/trending/…` pages (X's AI summaries) and aggregator accounts.
+- The last 7 days, every post, dated: the official API through `xurl`, already signed in. It matches bare keywords, so add context terms or `from:`. $0.005 per post returned; keep `max_results` at 10-20 (minimum 10).
 ```sh
 q=$(jq -rn --arg q '"exact phrase" more words -is:retweet -is:reply lang:en' '$q|@uri')
 xurl --auth app "/2/tweets/search/recent?query=$q&max_results=10&sort_order=relevancy&tweet.fields=created_at,public_metrics" \
@@ -38,7 +40,6 @@ xurl --auth app "/2/tweets/search/recent?query=$q&max_results=10&sort_order=rele
 - Drop `sort_order=relevancy` to get the newest posts first.
 - Results leave out the author. For a post worth citing, get the handle for free with `curl -s https://api.fxtwitter.com/status/ID | jq -r .tweet.author.screen_name`. Adding `expansions=author_id` bills $0.010 per author, which triples the cost.
 - `from:handle` finds someone's own posts, and `conversation_id:ID` finds the replies to a post (drop `-is:reply` and `lang:en` for that).
-- For posts older than 7 days, use WebSearch with `allowed_domains: ["x.com"]`.
 
 ## Skills
 
