@@ -7,7 +7,7 @@ description: "Search habits and source recipes (exa, Hacker News, GitHub, X) for
 
 - Cite the source that owns a claim (docs, the repo, the author's own post), not a write-up of it. "Best X" pages, "X vs Y" pages and X listicles are mostly marketing, so open what they point to.
 - Read the best hits in full before concluding, then search again with the terms they use.
-- If exa misses twice, try WebSearch, which uses a different index, before rephrasing a third time.
+- If exa misses twice, try built-in web search, which uses a different index, before rephrasing a third time.
 - Cite only URLs a tool returned. A blocked, empty or failed source means "not checked", never "nobody's talking about it". End your answer with what you checked and what you couldn't.
 
 ## Hacker News
@@ -30,7 +30,7 @@ curl -s "https://hn.algolia.com/api/v1/search?query=$(jq -rn --arg q 'QUERY' '$q
 ## X
 
 Two indexes; pick by age:
-- Any age, the posts that got traction: WebSearch with `allowed_domains: ["x.com"]`. Titles carry the author and text but no date, and it misses about the last day (`extended` doesn't help). Skip `x.com/i/trending/…` pages (X's AI summaries) and aggregator accounts.
+- Any age, the posts that got traction: built-in web search filtered to `x.com`. Titles carry the author and text but no date, and it misses about the last day. Skip `x.com/i/trending/…` pages (X's AI summaries) and aggregator accounts.
 - The last 7 days, every post, dated: the official API through `xurl`, already signed in. It matches bare keywords, so add context terms or `from:`. $0.005 per post returned; keep `max_results` at 10-20 (minimum 10).
 ```sh
 q=$(jq -rn --arg q '"exact phrase" more words -is:retweet -is:reply lang:en' '$q|@uri')
